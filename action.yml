@@ -1,0 +1,148 @@
+name: Certum sign
+description: Sign Windows files with a Certum SimplySign cloud certificate through ssign, then check each signature.
+author: caspervg
+
+inputs:
+  files:
+    description: Files to sign, one path or wildcard per line.
+    required: false
+    default: ""
+  run:
+    description: >-
+      PowerShell script that runs after the files are signed, with ssign on PATH and logged in.
+      Use it for tools that call ssign themselves, for example ISCC with /S.
+    required: false
+    default: ""
+  verify:
+    description: More files to check after the script, one path or wildcard per line. The files of "files" are always checked.
+    required: false
+    default: ""
+  certum-email:
+    description: Email of the SimplySign account.
+    required: true
+  certum-otp:
+    description: TOTP seed of the SimplySign account, as an otpauth:// URI or a base32 secret.
+    required: true
+  cert-sha1:
+    description: SHA-1 thumbprint of the signing certificate. A signature from any other certificate fails the check.
+    required: true
+  description:
+    description: Program name to put in the signature.
+    required: false
+    default: ""
+  url:
+    description: URL to put in the signature.
+    required: false
+    default: ${{ github.server_url }}/${{ github.repository }}
+  ssign-repo:
+    description: Git repository of ssign.
+    required: false
+    default: https://github.com/caspervg/ssign
+  ssign-rev:
+    description: Commit of ssign to build. Change it only after you review the diff.
+    required: false
+    default: 720b737c49b85f634f3bbc84d87160d9fb0d9077  # v0.1.12
+
+runs:
+  using: composite
+  steps:
+    - name: Check runner
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        echo "::error::certum-sign runs only on Windows runners, because it checks signatures with signtool."
+        exit 1
+
+    # Builds only the ssign CLI. The ssign-pkcs11 module is not built.
+    - name: Install ssign
+      shell: pwsh
+      env:
+        SSIGN_REPO: ${{ inputs.ssign-repo }}
+        SSIGN_REV: ${{ inputs.ssign-rev }}
+      run: |
+        cargo install --locked --git $env:SSIGN_REPO --rev $env:SSIGN_REV ssign
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    # XDG_RUNTIME_DIR puts the ssign login cache in a folder that a later step deletes.
+    - name: Sign files
+      if: inputs.files != ''
+      shell: pwsh
+      env:
+        CERTUM_EMAIL: ${{ inputs.certum-email }}
+        CERTUM_OTP: ${{ inputs.certum-otp }}
+        XDG_RUNTIME_DIR: ${{ runner.temp }}/ssign-session
+        FILES: ${{ inputs.files }}
+        SIGN_NAME: ${{ inputs.description }}
+        SIGN_URL: ${{ inputs.url }}
+      run: |
+        function Resolve-Files([string]$list) {
+          foreach ($line in $list -split "`n") {
+            $pattern = $line.Trim()
+            if (-not $pattern) { continue }
+            $found = @(Resolve-Path -Path $pattern -ErrorAction SilentlyContinue)
+            if (-not $found) { throw "No file matches $pattern" }
+            $found.Path
+          }
+        }
+        $paths = @(Resolve-Files $env:FILES)
+        $options = @()
+        if ($env:SIGN_NAME) { $options += '-n', $env:SIGN_NAME }
+        if ($env:SIGN_URL) { $options += '-u', $env:SIGN_URL }
+        ssign @options @paths
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    # ssign reuses the cached login, so one TOTP code covers the whole action.
+    - name: Run script
+      if: inputs.run != ''
+      shell: pwsh
+      env:
+        CERTUM_EMAIL: ${{ inputs.certum-email }}
+        CERTUM_OTP: ${{ inputs.certum-otp }}
+        XDG_RUNTIME_DIR: ${{ runner.temp }}/ssign-session
+        RUN_SCRIPT: ${{ inputs.run }}
+      run: |
+        $script = Join-Path $env:RUNNER_TEMP 'certum-sign-run.ps1'
+        Set-Content -Path $script -Value $env:RUN_SCRIPT
+        & $script
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    # The cached login can sign for about 30 minutes. ssign has no logout, so delete the cache.
+    - name: Delete ssign login cache
+      if: always()
+      shell: pwsh
+      run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'ssign-session')
+
+    # ssign does not check the signature of the timestamp. signtool and Windows do it here.
+    - name: Check signatures
+      shell: pwsh
+      env:
+        FILES: ${{ inputs.files }}
+        VERIFY: ${{ inputs.verify }}
+        CERT_SHA1: ${{ inputs.cert-sha1 }}
+      run: |
+        function Resolve-Files([string]$list) {
+          foreach ($line in $list -split "`n") {
+            $pattern = $line.Trim()
+            if (-not $pattern) { continue }
+            $found = @(Resolve-Path -Path $pattern -ErrorAction SilentlyContinue)
+            if (-not $found) { throw "No file matches $pattern" }
+            $found.Path
+          }
+        }
+        $paths = @(Resolve-Files ($env:FILES + "`n" + $env:VERIFY))
+        if (-not $paths) { throw "No files to check. Set files or verify." }
+        $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+          Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+        if (-not $signtool) { throw "signtool.exe was not found in the Windows SDK." }
+        foreach ($f in $paths) {
+          & $signtool verify /pa /tw $f
+          if ($LASTEXITCODE -ne 0) { throw "signtool rejected the signature or the timestamp of $f" }
+          $s = Get-AuthenticodeSignature $f
+          if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Thumbprint -ne $env:CERT_SHA1) {
+            throw "$f is not signed with certificate $env:CERT_SHA1. Status: $($s.Status). Signer: $($s.SignerCertificate.Subject)"
+          }
+          if ($s.TimeStamperCertificate.Issuer -notmatch 'CN=Certum Timestamping 2021 CA') {
+            throw "$f has no timestamp from Certum. Timestamp issuer: $($s.TimeStamperCertificate.Issuer)"
+          }
+          "$f is signed by $($s.SignerCertificate.Subject) and timestamped by $($s.TimeStamperCertificate.Subject)"
+        }
